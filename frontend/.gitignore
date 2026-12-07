@@ -1,0 +1,7 @@
+# 前端密钥（不要提交）
+.env.local
+.env*.local
+.npm-cache/
+.tmp/
+dist/
+node_modules/

@@ -1,0 +1,93 @@
+server:
+  port: 8080
+  servlet:
+    encoding:
+      charset: UTF-8
+      force: true
+
+spring:
+  application:
+    name: oldtown-trip
+  datasource:
+    url: jdbc:mysql://localhost:3306/oldtown_trip?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:qwertyuiop}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      # 注意：本机 Redis 端口是 6380，不是默认的 6379
+      port: ${REDIS_PORT:6380}
+      password: ${REDIS_PASSWORD:123456}
+      timeout: 3s
+      database: 0
+  jackson:
+    default-property-inclusion: non_null
+    time-zone: Asia/Shanghai
+    serialization:
+      write-dates-as-timestamps: false
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+  global-config:
+    db-config:
+      id-type: auto
+    banner: false
+
+# ---------------- 应用开关 ----------------
+app:
+  # 离线模式：短路高德/天气/大模型/Redis，交通退化为 Haversine 估算
+  offline: ${OFFLINE:false}
+
+# ---------------- 高德 ----------------
+amap:
+  # 环境变量 AMAP_WEB_KEY，或 application-local.yml 里配 amap.key
+  key: ${AMAP_WEB_KEY:}
+  base-url: https://restapi.amap.com
+  connect-timeout-ms: 3000
+  read-timeout-ms: 5000
+  default-adcode: "440100"
+
+# ---------------- AI ----------------
+ai:
+  # auto | deepseek | qwen | rule
+  # auto（推荐）：谁配了 Key 就用谁，不用手动同步这个字段
+  # rule：答辩时切到这里，演示"AI 完全不可用系统照样出结果"
+  provider: ${AI_PROVIDER:auto}
+  cache-enabled: true
+  deepseek:
+    api-key: ${DEEPSEEK_API_KEY:}
+    base-url: https://api.deepseek.com/v1
+    model: ${DEEPSEEK_MODEL:deepseek-chat}
+  qwen:
+    api-key: ${DASHSCOPE_API_KEY:}
+    base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    model: ${QWEN_MODEL:qwen-plus}
+
+# ---------------- 天气 ----------------
+weather:
+  enabled: true
+  # open-meteo（无需 Key，默认）| gd121（需申请 Key）
+  provider: ${WEATHER_PROVIDER:open-meteo}
+  gd121-key: ${GD121_KEY:}
+  city-code: "440100"
+  gd121-base-url: https://open.gd121.cn
+  open-meteo-base-url: https://api.open-meteo.com
+  latitude: 23.1291
+  longitude: 113.2644
+  connect-timeout-ms: 3000
+  read-timeout-ms: 5000
+
+# ---------------- 接口文档 ----------------
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+    tags-sorter: alpha
+  api-docs:
+    path: /v3/api-docs
+
+logging:
+  level:
+    com.oldtown.trip: INFO

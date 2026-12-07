@@ -1,0 +1,199 @@
+基于 Spring Boot 的广州老城核心区多约束分层行程规划系统设计与实现
+
+一、技术栈总览
+层次	技术选型	版本基准	说明
+后端框架	Spring Boot	3.5.x（Java 21）	Spring Boot 3.5 支持 Java 17 最低、Java 21 推荐，是当前主流稳定版本
+Java 版本	OpenJDK	21	Spring Boot 3.2+ 完整支持 Java 21 的虚拟线程和 record 特性
+后端 HTTP 客户端	Spring RestClient 或 WebClient	—	调用高德、天气、AI 等外部 API；RestClient 同步够用，WebClient 适合流式 AI 响应
+前端框架	Vue 3 + Vite	Vue 3.5.x，Vite 7+	Vite 构建，开发体验好
+前端 UI	Element Plus	2.14.x	当前稳定版本，兼容 Vue 3
+前端地图	高德 JS API 2.0	—	路线折线、Marker 标记、信息窗体，与后端 Web 服务 API 坐标系一致（GCJ-02）
+数据库	MySQL	8.x	景点、餐厅、酒店、测试用例、规划结果
+缓存	Redis	7.x	缓存高德 POI 详情和路径规划结果，避免重复调用触发 QPS 限流
+AI — 主 Provider	DeepSeek API	deepseek4j 1.6.1	Spring Boot Starter 方式接入，支持超时、重试、流式、结构化输出
+AI — 备 Provider	通义千问 DashScope	dashscope-sdk-java	作为 DeepSeek 不可用时的切换备选，支持流式和非流式
+TSP 求解 — 主路径	自写 Java 代码	—	最近邻构造初始解 + 2-opt 改进 + 时间窗可行性校验，约 200 行，零外部依赖
+TSP 求解 — 对照基线	OR-Tools Java	ortools-java	仅用于实验章节的对比，不作为生产路径依赖
+API 文档	SpringDoc OpenAPI	—	自动生成接口文档，答辩演示方便
+构建工具	Maven	3.9+	后端依赖管理；前端用 pnpm 或 npm
+刻意不引入的东西：不拆微服务、不用消息队列、不用 Docker 编排、不训练模型。毕设的时间应该花在 TSP 求解器、约束校验和对比实验上，而不是基础设施。
+
+二、外部 API 接入清单（逐项可操作）
+2.1 高德地图 Web 服务 API
+用途：POI 搜索（景点/餐厅/酒店）、步行路径规划、公交/地铁路径规划。
+
+接入方式：Spring Boot 后端用 RestClient 封装，Base URL 为 https://restapi.amap.com/v3（或路径规划 2.0 的 v5 接口）。
+
+关键接口与参数：
+
+接口	用途	关键参数
+/place/text	关键字 POI 搜索	keywords、city（广州 adcode 440100）、types、citylimit=true
+/place/around	周边搜索	location（经纬度）、radius、types
+/place/detail	POI 详情（含 business 扩展）	id（POI ID）；需显式请求 business 或 show_fields 才能拿到评分 rating 和人均 cost
+/direction/walking	步行路径规划	origin、destination；返回 distance（米）和 duration（秒）
+/direction/transit/integrated	公交/地铁路径规划	origin、destination、city、cityd；返回方案中的地铁线路、start_time/end_time（首末班车）、距离字段
+限流与缓存策略（必须做）：高德免费 API 有 QPS 和日调用量限制，超限返回 10003（配额超限）或 10004（QPS 超限）。在 Spring Boot 层做两级缓存：
+
+本地缓存（Caffeine）：短时高频的同一请求，TTL 设 5—10 分钟；
+
+Redis 缓存：POI 详情和路径规划结果，Key 用 MD5(起点+终点+交通方式) 标准化，TTL 设数天；地址和坐标的映射关系相对稳定，但不要设永久，防止高德数据更新后缓存不刷新。
+
+降级路径：高德 API 不可用或配额耗尽时，路径规划回退到 Haversine 直线距离 × 经验系数（步行 ×1.3，地铁 ×1.2）作为近似交通时间，并在行程输出中标注“交通时间为估算值，建议出行前用地图确认”。
+
+2.2 高德 JS API 2.0（前端）
+用途：行程展示页的地图可视化——每日路线折线（AMap.Polyline）、景点/餐厅 Marker、信息窗体。
+
+接入方式：Vue 3 中通过 @amap/amap-jsapi-loader 异步加载，需要在前端环境变量中配置 JS API Key 和安全密钥。JS API Key 与 Web 服务 Key 是两个不同的 Key，不能混用。
+
+关键用法：路线的 path 是经纬度数组，直接来自后端返回的行程 JSON 中每个景点/餐厅/酒店的坐标；Marker 用 new AMap.Marker({ position, map }) 逐个添加，路线折线用 new AMap.Polyline({ path, map }) 绘制。
+
+2.3 DeepSeek API（AI 主 Provider）
+用途：偏好解析（自然语言 → 约束参数）、冲突解释与替代建议生成。
+
+接入方式：使用 deepseek4j 的 Spring Boot Starter，Maven 依赖为：
+
+xml
+<dependency>
+    <groupId>io.github.pig-mesh.ai</groupId>
+    <artifactId>deepseek-spring-boot-starter</artifactId>
+    <version>1.6.1</version>
+</dependency>
+配置只需 deepseek.api-key: ${DEEPSEEK_API_KEY}，默认模型为 deepseek-flash，需要更强推理时可切换 deepseek-v4-pro。
+
+超时与重试：deepseek4j 支持自定义连接参数、超时设置和请求响应日志。在你的 AiService 封装层中额外设置：
+
+连接超时 5 秒，读取超时 10 秒；
+
+重试 1 次，指数退避；重试前先判断是否可重试（429/5xx 可重试，400 schema 错误不重试）；
+
+重试仍失败 → 降级到规则引擎。
+
+结构化输出校验：偏好解析要求模型输出 JSON，Java 侧用 Jackson 反序列化到 PreferenceConstraint 对象。如果 json.loads 级别的解析失败（比如模型输出被 markdown 代码块包裹），不把脏数据传入 TSP 求解器，直接走降级路径。
+
+2.4 通义千问 DashScope（AI 备 Provider）
+用途：当 DeepSeek API 不可用或超时时，切换到通义千问作为备选。
+
+接入方式：Maven 依赖：
+
+xml
+<dependency>
+    <groupId>com.alibaba</groupId>
+    <artifactId>dashscope-sdk-java</artifactId>
+</dependency>
+API Key 通过环境变量 DASHSCOPE_API_KEY 传入，模型可用 qwen-turbo 或更高版本。GenerationParam 支持流式和非流式，AiService 内部通过配置项 ai.provider=deepseek|qwen 切换，代码不写死 Provider。
+
+2.5 天气 API
+主路径：广东应急气象开放接口（open.gd121.cn），支持 JSON/XML，城市代码广州 440100，提供天气实况和 3 天预报。
+
+备选：Open-Meteo（无需 Key），按经纬度查询，适合快速跑通原型。
+
+用途：在约束校验器中判断降雨/高温，作为软约束影响景点优先级和时段分配，而不是硬过滤。
+
+2.6 广州地铁票价（自行计算，不调 API）
+规则（来自广州市政府公开信息）：
+
+起步 4 公里以内 2 元；4—12 公里每递增 4 公里加 1 元；12—24 公里每递增 6 公里加 1 元；24 公里以后每递增 8 公里加 1 元。APM 线实行 2 元单一票制。
+
+实现方式：从高德公交路径规划结果中获取两站间的轨道里程，代入上述规则计算票价。不依赖 API 返回的 ticket_price 字段，因为该字段可能因坐标精度问题缺失或异常。
+
+2.7 地铁首末班车
+主数据源：高德公交路径规划 API 返回的 start_time（首班车）和 end_time（末班车）字段。
+
+交叉核对：广州地铁官方 APP 或小程序，对越秀—荔湾核心区涉及的车站整理一张站点级首末班车表存入数据库，规划时查表校验。对于毕设规模（十几个站点），手动整理几十条记录完全可行。
+
+三、项目流程（按可交付节点划分）
+阶段 0：环境与骨架（1 周）
+初始化 Spring Boot 3.5 + Java 21 Maven 项目，引入 Web、MySQL、Redis、deepseek4j、dashscope-sdk-java、ortools-java 依赖；
+
+初始化 Vue 3 + Vite + Element Plus 前端项目；
+
+申请并配置所有 Key：高德 Web 服务 Key、高德 JS API Key + 安全密钥、DeepSeek API Key、DashScope API Key；
+
+Key 全部走环境变量或 application-local.yml（不提交到 Git），前端 Key 放在 .env.local。
+
+交付：前后端能启动，能调通一个最简单的高德 POI 搜索接口。
+
+阶段 1：数据管线与静态知识库（1.5—2 周）
+从广州市文旅局 A 级景区名录中筛选越秀—荔湾的 15 个左右景点，录入 MySQL（名称、经纬度、类型、门票、开放时间、来源标注）；
+
+录入酒店 Depot 候选（3—5 个）和餐厅候选池（初始可 20—30 条）；
+
+实现高德 POI 搜索/详情、步行路径规划、公交路径规划的 Spring Boot 封装，接入 Caffeine + Redis 两级缓存；
+
+实现广州地铁票价计算函数和首末班车查表校验。
+
+交付：给定任意两个景点，后端能返回交通时间、步行时间、地铁票价和运营时间校验结果。
+
+阶段 2：TSP-TW 求解器（1.5—2 周，核心）
+实现最近邻构造初始路线（O(n²)）；
+
+实现2-opt 局部搜索：遍历不相邻边对，交换后若总交通时间下降则接受；每轮交换后执行时间窗可行性校验（按新顺序模拟时间轴，检查每个景点到达时间是否在开放时间内、地铁是否在运营时段、总时长是否超限），不可行则撤销交换；
+
+输出：每日景点访问顺序 + 预计到达时间 + 游览时长 + 交通时间；
+
+先用命令行或 JUnit 跑通，不依赖前端；
+
+同一批测试数据用 OR-Tools 跑一遍，记录求解时间和路线质量，作为后续实验的对照基线。
+
+交付：输入景点集合和约束参数，输出一份可校验的景点排序结果。
+
+阶段 3：完整行程拼装与约束校验（1.5—2 周）
+酒店层：确定每日 Depot，不进入 TSP；
+
+餐厅层：在午/晚餐时间窗内按当天路线顺路检索候选，营业时间硬约束，人均消费参与预算累计；
+
+约束校验器：开放时间、地铁首末班车、每日总时长（硬）；天气、预算（软，输出调整建议而非判无解）；
+
+行程 JSON 输出：每个景点附“为什么这样排”的简要依据（目标值 + 约束满足情况）。
+
+交付：后端接口能返回一份完整的结构化行程 JSON，不依赖 AI。
+
+阶段 4：AI 层封装与降级（1 周）
+定义 AiService 接口，提供 parsePreference(String text) → PreferenceConstraint 和 explainConflict(ConflictContext) → String 两个方法；
+
+实现 DeepSeekProvider（deepseek4j）和 QwenProvider（DashScope），通过 ai.provider 配置切换；
+
+实现超时、重试、JSON schema 校验；
+
+实现规则引擎降级路径：偏好解析回退到关键词映射（“历史” → 历史文化类权重上调，“少走路” → 步行时间权重上调），冲突解释回退到模板文案；
+
+演示缓存：提前录制几组典型请求的 AI 响应，答辩时网络异常可切换缓存模式。
+
+交付：自然语言偏好能转成约束参数；AI 不可用时系统仍能出可用行程。
+
+阶段 5：前端页面（1.5—2 周）
+偏好输入页：日期、天数、同行类型、偏好标签、预算、酒店选择；
+
+行程展示页（演示重点）：时间轴行程表 + 高德 JS API 地图路线与 Marker + 天气/门票/交通标注 + “为什么这样排”说明 + 冲突替代建议；
+
+管理侧：数据管理表格（景点/酒店/餐厅）、测试用例管理、实验指标图表。
+
+交付：可完整演示的端到端系统。
+
+阶段 6：对比实验与论文数据（1 周）
+构造 4—6 组测试用例（历史文化型、亲子低步行型、预算敏感型、雨天调整型、一日游 vs 两日游）；
+
+跑三组对比：人工规则排序 vs 分层 2-opt vs OR-Tools；
+
+指标：求解时间、行程可行性、总交通时间、预算偏差、偏好满足度；
+
+附加数据质量指标：高德 POI business 字段缺失率、AI 降级触发率。
+
+交付：论文“实验与分析”章节的完整数据表。
+
+阶段 7：打磨与答辩（0.5—1 周）
+演示缓存开关、离线兜底；
+
+接口文档、系统截图、PPT；
+
+答辩话术演练：重点练“和携程有什么区别”“AI 挂了怎么办”“为什么不用 OR-Tools 做生产路径”。
+
+四、API 接入的关键“安全动作”汇总
+风险点	安全动作
+高德 API 配额超限	Caffeine + Redis 两级缓存；Key 用 MD5 标准化；降级到 Haversine 估算
+DeepSeek 超时/失败	超时 5—10 秒，重试 1 次指数退避；重试前判断可重试性；仍失败降级到规则引擎
+AI 输出脏 JSON	Jackson 反序列化失败即降级，不把脏数据传入 TSP 求解器
+API Key 泄露	Key 只放后端环境变量；前端高德 JS Key 配置域名白名单；Git 忽略 application-local.yml 和 .env.local
+答辩现场网络异常	提前缓存典型 AI 响应和高德路径结果，准备离线演示开关
+OR-Tools native 库环境问题	OR-Tools 只用于实验对照，不进入生产路径；生产路径用纯 Java 自写 2-opt，零外部依赖
+一句话总结：后端用 Spring Boot 3.5 + Java 21 承接高德 Web API、天气 API 和 AI API，前端用 Vue 3 + 高德 JS API 2.0 做可视化，核心 TSP-TW 用纯 Java 自写保证可讲可调，AI 层用 deepseek4j + DashScope 做可切换、可降级的增强层。按阶段 0→6 推进，每个阶段都有可独立验证的交付物，不会出现“做到一半没法展示”的情况。

@@ -1,0 +1,44 @@
+# ============================================================
+#  本地私有配置 —— 只有这里需要你填
+# ============================================================
+#
+#  Spring Boot 启动时会自动读取「启动目录下的 config/application.yml」，
+#  并覆盖 jar 里那份 application.yml 的同名项。
+#  → 所以：不用加 --spring.profiles.active，改完重启就生效，也不用重新打包。
+#
+#  复制本文件为 application.yml 后填写，application.yml 不会被提交。
+#  提交到仓库的模板是同目录下的 application.yml.example。
+#
+# ------------------------------------------------------------
+#  需要填的只有下面 2 个（天气 Key 等以后要用再填）
+# ------------------------------------------------------------
+
+amap:
+  # 【必填】高德开放平台 → 应用管理 → 添加 Key → 服务平台选「Web服务」
+  #  地址：https://console.amap.com/dev/key/app
+  #  这是给后端调接口用的，不需要域名白名单
+  key: ""            # 【必填】粘贴 Web 服务 Key
+
+ai:
+  # auto = 谁填了 Key 就用谁（推荐，不用改这里）
+  # 也可显式写 deepseek / qwen / rule（rule = 强制规则引擎，答辩演示用）
+  provider: auto
+
+  deepseek:
+    # 不用 DeepSeek 就留空
+    api-key: ""
+
+  qwen:
+    # 阿里云百炼：https://bailian.console.aliyun.com → API-KEY 管理
+    api-key: ""        # 如用千问则粘贴 Key
+    base-url: https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1
+    model: deepseek-v4.1-flash
+
+# ------------------------------------------------------------
+#  天气（暂时留空，不影响运行）
+# ------------------------------------------------------------
+weather:
+  # open-meteo 免 Key，是默认值，现在就能用
+  # 想用广东应急气象数据时，改成 gd121 并填 gd121-key
+  provider: open-meteo
+  gd121-key: ""

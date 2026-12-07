@@ -1,0 +1,40 @@
+# ---- 密钥：绝不提交 ----
+.env
+.env.local
+.env.*.local
+application-local.yml
+**/application-local.yml
+
+# ---- Java / Maven ----
+backend/target/
+*.class
+*.jar
+*.war
+*.log
+.m2repo/
+.tmp-jar/
+.tmp-jar2/
+.dsh-write-probe.txt
+backend/cp.txt
+
+# ---- 前端 ----
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/.npm-cache/
+frontend/.tmp/
+
+# ---- IDE ----
+.idea/
+*.iml
+.vscode/
+
+# ---- 文档临时图 ----
+docs/*.png
+
+# ---- 本地私有配置（只放 Key，不提交）----
+backend/config/application.yml
+frontend/.env.local
+
+# Vite 缓存（从仓库根误启动时会产生）
+.vite/
